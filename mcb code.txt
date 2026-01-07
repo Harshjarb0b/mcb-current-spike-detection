@@ -1,0 +1,361 @@
+/*
+  ESP32 ACS712 monitor + SSR cycle (fixed)
+  - SSR OFF for 2s (initial readings)
+  - SSR ON until peak detected (>10A)
+  - Hold 0.5s, then SSR OFF and cooldown 5s
+  - Cycle repeats automatically
+  - Web page: last 50 readings chart, peak table, SSR status
+  - /data returns JSON that the web UI polls
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ==== WiFi Credentials ====
+const char* ssid = "OnePlus Nord";
+const char* password = "ratan@2004";
+
+// ==== Web Server ====
+WebServer server(80);
+
+// ==== Hardware / pins ====
+const int currentPin = 35;   // ACS712 analog output -> ADC1_CH7 (GPIO35)
+const int ssrPin     = 26;   // SSR control pin (drive HIGH to enable SSR)
+
+// ==== Calibration ====
+float vRef = 3.3;
+int adcMax = 4095;       // 12-bit ESP32 ADC
+float Ical = 30.0;       // scale factor (adjust for your ACS712)
+float Inoise = 0.05;     // noise floor (A)
+
+// ==== Timing & sampling ====
+const unsigned long sampleInterval = 20;   // 20 ms sampling
+unsigned long lastSampleTime = 0;
+float latestIrms = 0.0;
+
+// ==== State machine timings ====
+const unsigned long initReadDuration = 2000UL;  // SSR OFF initial readings -> 2 seconds
+const unsigned long holdDuration     = 500UL;   // hold after peak -> 0.5 second
+const unsigned long restartDelay     = 5000UL;  // cooldown -> 5 seconds
+
+// ==== Peak logic ====
+const float peakThreshold = 6.0;    // threshold in A
+
+// ==== State machine ====
+enum Mode { MODE_INIT_READ = 0, MODE_SSR_ON = 1, MODE_PEAK_HOLD = 2, MODE_COOLDOWN = 3 };
+Mode mode = MODE_INIT_READ;
+unsigned long modeStartTime = 0;
+
+// ==== Peak and reporting flags (declared globally so setup()/loop() can use them) ====
+bool peakDetected = false;            // set when peak found in SSR_ON
+bool peakReportedToClient = true;     // allow server->client to report a single "peak" event
+float lastPeakValue = 0.0;
+unsigned long lastPeakMillis = 0;
+
+// optional in-memory peak history (small local store)
+#define MAX_PEAK_HISTORY 100
+struct PeakEntry { float value; unsigned long t; };
+PeakEntry peakHistory[MAX_PEAK_HISTORY];
+int peakHistoryCount = 0;
+
+// ==== Fast RMS measurement ====
+float fastRMS(int pin, float calibration, float noiseThreshold) {
+  const int samples = 50;
+  long sumSq = 0;
+  for (int i = 0; i < samples; i++) {
+    int raw = analogRead(pin);
+    int centered = raw - (adcMax / 2);
+    sumSq += (long)centered * centered;
+  }
+  float meanSq = (float)sumSq / samples;
+  float rms = sqrt(meanSq);
+  float value = (rms * calibration) / (adcMax / 2)-11;
+  if (value < noiseThreshold) value = 0.0;
+  return value;
+}
+
+// ==== Web page HTML + JS ====
+String getHTMLPage() {
+  String html = R"rawliteral(
+  <!DOCTYPE html>
+  <html>
+  <head>
+    <title>ESP32 Current Monitor + SSR</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+      body { font-family: Arial, sans-serif; text-align: center; }
+      .card { margin:12px auto; padding:12px; border-radius:10px; background:#f7f7f7; width:95%; max-width:900px; box-shadow:0 2px 8px rgba(0,0,0,0.08); }
+      canvas { max-width: 100%; }
+      table { width:80%; margin:10px auto; border-collapse: collapse; }
+      th, td { padding:6px 8px; border:1px solid #aaa; text-align:center; }
+      #SSRstatus { font-weight:bold; }
+    </style>
+  </head>
+  <body>
+    <h2>ESP32 AC Current Monitor + SSR Cycle</h2>
+
+    <div class="card">
+      <div><span id="current">Current: -- A</span> &nbsp; &nbsp; <span id="SSRstatus">SSR: OFF</span></div>
+    </div>
+
+    <div class="card">
+      <canvas id="myChart" height="140"></canvas>
+    </div>
+
+    <div class="card">
+      <h3>Peak History</h3>
+      <table id="peakTable">
+        <tr><th>#</th><th>Peak Current (A)</th><th>Timestamp</th></tr>
+      </table>
+    </div>
+
+    <script>
+      // Chart setup
+      const ctx = document.getElementById('myChart').getContext('2d');
+      const chart = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: [],
+          datasets: [{
+            label: 'Current (A)',
+            borderColor: 'red',
+            fill: false,
+            pointBackgroundColor: [],
+            pointRadius: 5,
+            data: []
+          }]
+        },
+        options: {
+          animation: false,
+          responsive: true,
+          scales: {
+            x: { display: false },
+            y: { min: 0, max: 30 }
+          }
+        }
+      });
+
+      let peakCounter = 0;
+      let monitoringStopped = false;
+      let peakIndex = -1;
+
+      async function fetchData(){
+        try {
+          const res = await fetch('/data');
+          const obj = await res.json();
+
+          document.getElementById('current').innerText = 'Current: ' + obj.current.toFixed(2) + ' A';
+          document.getElementById('SSRstatus').innerText = 'SSR: ' + (obj.ssr_on ? 'ON' : 'OFF');
+
+          monitoringStopped = obj.monitoringStopped;
+
+          // If monitoring active, add data
+          if(!monitoringStopped){
+            chart.data.labels.push('');
+            chart.data.datasets[0].data.push(obj.current);
+            chart.data.datasets[0].pointBackgroundColor.push('red');
+
+            if(chart.data.labels.length > 50){
+              chart.data.labels.shift();
+              chart.data.datasets[0].data.shift();
+              chart.data.datasets[0].pointBackgroundColor.shift();
+              if(peakIndex >= 0) peakIndex--;
+            }
+          }
+
+          // If server reports a new peak, highlight and add to table
+          if(obj.peak_flag){
+            // highlight last point if present
+            if(chart.data.datasets[0].data.length > 0){
+              let idx = chart.data.datasets[0].data.length - 1;
+              chart.data.datasets[0].pointBackgroundColor[idx] = 'blue';
+              peakIndex = idx;
+            }
+
+            // append table row
+            peakCounter++;
+            const table = document.getElementById('peakTable');
+            const row = table.insertRow(-1);
+            const c1 = row.insertCell(0);
+            const c2 = row.insertCell(1);
+            const c3 = row.insertCell(2);
+            c1.innerText = peakCounter;
+            c2.innerText = Number(obj.peak_value).toFixed(2);
+            const t = new Date(obj.peak_time_ms);
+            c3.innerText = t.toLocaleTimeString();
+          }
+
+          chart.update();
+        } catch (e) {
+          // ignore transient errors
+          console.log('fetch error', e);
+        }
+      }
+
+      // poll every 20 ms
+      setInterval(fetchData, 20);
+    </script>
+  </body>
+  </html>
+  )rawliteral";
+  return html;
+}
+
+// ==== HTTP handlers ====
+void handleRoot() {
+  server.send(200, "text/html", getHTMLPage());
+}
+
+// /data returns JSON: { current, ssr_on, peak_flag, peak_value, peak_time_ms, monitoringStopped }
+void handleData() {
+  bool ssrOn = (digitalRead(ssrPin) == HIGH);
+  bool peakFlag = false;
+  float peakVal = 0.0;
+  unsigned long peakT = 0;
+
+  // If a new peak was recorded by loop() and not yet reported to client, report it once
+  if (!peakReportedToClient && lastPeakMillis != 0) {
+    peakFlag = true;
+    peakVal = lastPeakValue;
+    peakT = lastPeakMillis;
+    peakReportedToClient = true; // report once
+  }
+
+  bool monitoringStoppedFlag = (mode == MODE_COOLDOWN);
+
+  String json = "{\"current\":" + String(latestIrms, 2)
+                + ",\"ssr_on\":" + String(ssrOn ? "true" : "false")
+                + ",\"peak_flag\":" + String(peakFlag ? "true" : "false")
+                + ",\"peak_value\":" + String(peakVal, 2)
+                + ",\"peak_time_ms\":" + String(peakT)
+                + ",\"monitoringStopped\":" + String(monitoringStoppedFlag ? "true" : "false")
+                + "}";
+
+  server.send(200, "application/json", json);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(ssrPin, OUTPUT);
+  digitalWrite(ssrPin, LOW);
+
+  analogReadResolution(12); // ensure 12-bit ADC resolution
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("Connected! IP: ");
+  Serial.println(WiFi.localIP());
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.begin();
+
+  // initialize state machine
+  mode = MODE_INIT_READ;
+  modeStartTime = millis();
+  peakDetected = false;
+  peakReportedToClient = true; // nothing to report yet
+  lastPeakMillis = 0;
+  lastPeakValue = 0.0;
+}
+
+void loop() {
+  server.handleClient();
+
+  unsigned long now = millis();
+
+  // sample regularly
+  if (now - lastSampleTime >= sampleInterval) {
+    lastSampleTime = now;
+    latestIrms = fastRMS(currentPin, Ical, Inoise);
+  }
+
+  // Non-blocking state machine
+  switch (mode) {
+    case MODE_INIT_READ:
+      digitalWrite(ssrPin, LOW);
+      if (now - modeStartTime >= initReadDuration) {
+        // move to SSR ON pulse
+        mode = MODE_SSR_ON;
+        modeStartTime = now;
+        peakDetected = false;
+        peakReportedToClient = false; // allow next peak report
+        lastPeakMillis = 0;
+        lastPeakValue = 0.0;
+        digitalWrite(ssrPin, HIGH); // turn SSR ON to create load
+        Serial.println("MODE -> SSR_ON (pulse start)");
+      }
+      break;
+
+    case MODE_SSR_ON:
+      digitalWrite(ssrPin, HIGH);
+      if (!peakDetected && latestIrms > peakThreshold) {
+        peakDetected = true;
+        lastPeakValue = latestIrms;
+        lastPeakMillis  = now;
+        // save to local history
+        if (peakHistoryCount < MAX_PEAK_HISTORY) {
+          peakHistory[peakHistoryCount].value = lastPeakValue;
+          peakHistory[peakHistoryCount].t = lastPeakMillis;
+          peakHistoryCount++;
+        }
+        // go to hold state (still ON while holding)
+        mode = MODE_PEAK_HOLD;
+        modeStartTime = now;
+        Serial.printf("Peak detected: %.2f A -> MODE_PEAK_HOLD\n", lastPeakValue);
+      }
+      // safety timeout (if no peak within 3s while SSR ON)
+      if (!peakDetected && (now - modeStartTime > 3000UL)) {
+        Serial.println("SSR_ON safety timeout -> COOLDOWN");
+        digitalWrite(ssrPin, LOW);
+        mode = MODE_COOLDOWN;
+        modeStartTime = now;
+        peakReportedToClient = true; // nothing to report
+      }
+      break;
+
+    case MODE_PEAK_HOLD:
+      digitalWrite(ssrPin, HIGH);
+      if (now - modeStartTime >= holdDuration) {
+        // turn off SSR and enter cooldown
+        digitalWrite(ssrPin, LOW);
+        mode = MODE_COOLDOWN;
+        modeStartTime = now;
+        Serial.println("MODE -> COOLDOWN (SSR OFF), hold finished");
+      }
+      break;
+
+    case MODE_COOLDOWN:
+      digitalWrite(ssrPin, LOW);
+      if (now - modeStartTime >= restartDelay) {
+        // restart cycle
+        mode = MODE_INIT_READ;
+        modeStartTime = now;
+        peakDetected = false;
+        peakReportedToClient = true; // clear previous reporting until new peak
+        lastPeakMillis = 0;
+        lastPeakValue = 0.0;
+        Serial.println("MODE -> INIT_READ (cycle restart)");
+      }
+      break;
+  }
+
+  // periodic debug log every 200ms
+  static unsigned long lastLog = 0;
+  if (millis() - lastLog >= 200) {
+    lastLog = millis();
+    Serial.print("I_rms: ");
+    Serial.print(latestIrms, 2);
+    Serial.print(" A | mode: ");
+    Serial.print((int)mode);
+    Serial.print(" | SSR: ");
+    Serial.println(digitalRead(ssrPin) == HIGH ? "ON" : "OFF");
+  }
+}
